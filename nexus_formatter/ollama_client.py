@@ -98,6 +98,10 @@ class OllamaClient:
                 {"role": "user", "content": user_prompt},
             ],
             "stream": False,
+            # Ollama >= 0.5 constrains generation at the sampler level using
+            # this schema. Older versions reject it with a 400; we surface a
+            # clear upgrade message rather than silently degrading.
+            "format": RESPONSE_SCHEMA,
             "options": options,
         }
         self.last_done_reason = None
@@ -120,6 +124,17 @@ class OllamaClient:
                     last_error = OllamaError(f"Server error {resp.status_code}: {resp.text[:200]}")
                     logger.warning("Ollama server error (attempt %d/%d): %s",
                                    attempt, self.max_retries, last_error)
+                elif resp.status_code == 400:
+                    # Most likely an Ollama version that predates JSON-schema
+                    # support in `format` (added in 0.5). Fail loudly so the
+                    # user upgrades rather than getting silently degraded
+                    # output.
+                    raise OllamaError(
+                        f"Ollama rejected the request (400): {resp.text[:300]}\n"
+                        f"This tool requires Ollama >= 0.5 (JSON schema support "
+                        f"in `format`). Upgrade with: curl -fsSL "
+                        f"https://ollama.com/install.sh | sh"
+                    )
                 elif resp.status_code >= 400:
                     raise OllamaError(f"Bad request ({resp.status_code}): {resp.text[:300]}")
                 else:

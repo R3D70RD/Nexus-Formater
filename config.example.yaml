@@ -24,3 +24,6 @@ backoff_base: 2               # seconds; wait time grows with each retry attempt
 
 max_notes_per_batch: 5        # how many small notes to pack into one request
 max_chars_per_batch: 6000     # start a new batch once this many characters are queued
+
+# Requires Ollama >= 0.5 (JSON schema support in `format`). Older versions
+# are rejected with a clear upgrade message rather than silently degraded.

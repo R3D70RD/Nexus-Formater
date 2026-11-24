@@ -12,17 +12,25 @@ from typing import List, Optional
 from .batching import build_batches
 from .config import Config
 from .logging_setup import record_result
-from .manifest import load_manifest, mark_failed, mark_success, needs_processing, save_manifest
+from .manifest import (
+    get_entry,
+    load_manifest,
+    mark_failed,
+    mark_success,
+    needs_processing,
+    save_manifest,
+)
 from .ollama_client import OllamaClient, OllamaError, OllamaTruncatedError
 from .parsing import (
+    body_hash,
     build_user_prompt,
+    derive_source_title,
     find_unterminated_ids,
     is_empty_note,
     normalize_frontmatter,
-    parse_batch_response,
+    parse_response,
     render_note,
     split_frontmatter,
-    split_quality,
 )
 from .progress import Progress
 
@@ -129,24 +137,39 @@ def _process_batch(batch, client, config: Config, manifest, stats, progress, _re
             _record_failure(f, config, manifest, stats, progress, str(e))
         return
 
-    parsed = parse_batch_response(raw, ids)
+    parsed = parse_response(raw, ids)
     missing = [i for i in ids if i not in parsed]
 
-    # Detect truncation: a >>>NOTE_START<<< with no matching >>>NOTE_END<<<
-    # means the model was cut off mid-note. Don't retry those individually.
+    # Detect truncation. Two signals:
+    #   1. done_reason == "length" from the client (authoritative).
+    #   2. A >>>NOTE_START<<< with no matching >>>NOTE_END<<< (best-effort,
+    #      for models that emit markers despite the JSON contract).
+    # Retrying the same prompt will truncate again, so don't retry the
+    # missing notes individually. But any notes that *did* parse cleanly
+    # before the cut-off are still good -- save them and only fail the rest.
+    done_reason = getattr(client, "last_done_reason", None) or "unknown"
     unterminated = find_unterminated_ids(raw, ids)
-    if unterminated:
-        done_reason = getattr(client, "last_done_reason", None) or "unknown"
+    if done_reason == "length" or unterminated:
         msg = (
             f"Model output truncated (done_reason={done_reason}, "
             f"{len(raw)} chars, unterminated note id(s)={unterminated}). "
             f"Increase num_ctx or reduce batch size."
         )
         logger.error("Batch truncated [%s]: %s", names, msg)
-        for i in unterminated:
+        for i, note in parsed.items():
+            f = ids[i]
+            try:
+                _save_note(f, note, config, manifest)
+                stats["success"] += 1
+                record_result(config.log_dir, str(f.relative_to(config.input_dir)), True)
+                logger.info("OK    %s", f.relative_to(config.input_dir))
+            except Exception as e:
+                logger.exception("Failed to save %s", f)
+                _record_failure(f, config, manifest, stats, progress, str(e))
+            progress.advance()
+        for i in missing:
             _record_failure(ids[i], config, manifest, stats, progress, msg)
-        # Only retry notes that were cleanly omitted (not cut off).
-        missing = [i for i in missing if i not in unterminated]
+        return
 
     if missing and len(batch) > 1:
         logger.warning("Batch response incomplete (%d/%d parsed); retrying missing note(s) individually.",
@@ -154,10 +177,10 @@ def _process_batch(batch, client, config: Config, manifest, stats, progress, _re
         for i in missing:
             _process_batch([ids[i]], client, config, manifest, stats, progress, _retry=True)
 
-    for i, note_text in parsed.items():
+    for i, note in parsed.items():
         f = ids[i]
         try:
-            _save_note(f, note_text, config, manifest)
+            _save_note(f, note, config, manifest)
             stats["success"] += 1
             record_result(config.log_dir, str(f.relative_to(config.input_dir)), True)
             logger.info("OK    %s", f.relative_to(config.input_dir))
@@ -188,24 +211,72 @@ def _record_failure(f: Path, config: Config, manifest, stats, progress, error: s
     progress.advance()
 
 
-def _save_note(f: Path, note_text: str, config: Config, manifest) -> None:
+def _save_note(f: Path, note: dict, config: Config, manifest) -> None:
     rel_path = str(f.relative_to(config.input_dir))
-    note_body, quality = split_quality(note_text)
-    fm, body = split_frontmatter(note_body)
-    parse_ok = bool(fm) or note_body.startswith("#")
+    fm = note.get("frontmatter") or {}
+    body = note.get("body") or ""
+    rating = note.get("rating")
+    missing_info = note.get("missing_info") or ""
 
-    frontmatter = normalize_frontmatter(fm, rel_path, quality, parse_ok)
+    # Derive the wikilink target from the *input* note's H1 (or filename).
+    input_text = f.read_text(encoding="utf-8", errors="replace")
+    source_title = derive_source_title(f, input_text)
+
+    # Preserve created/modified across reprocesses. Prefer the manifest
+    # (authoritative), fall back to the existing output file's frontmatter.
+    entry = get_entry(manifest, rel_path)
+    out_path = config.output_dir / rel_path
+    existing_fm: dict = {}
+    if out_path.exists():
+        try:
+            existing_fm, _ = split_frontmatter(out_path.read_text(encoding="utf-8"))
+        except OSError:
+            existing_fm = {}
+
+    created = entry.get("created") or existing_fm.get("created")
+    prev_modified = entry.get("modified") or existing_fm.get("modified")
+    prev_body_hash = entry.get("body_hash")
+
+    new_body_hash = body_hash(body)
+    if prev_body_hash is None and out_path.exists():
+        # No manifest record yet: compare against the existing file's body.
+        try:
+            _, existing_body = split_frontmatter(out_path.read_text(encoding="utf-8"))
+            prev_body_hash = body_hash(existing_body)
+        except OSError:
+            prev_body_hash = None
+
+    from datetime import date as _date
+    today = _date.today().isoformat()
+    modified = prev_modified if (prev_body_hash == new_body_hash and prev_modified) else today
+
+    frontmatter = normalize_frontmatter(fm, source_title, created=created, modified=modified)
     final_content = render_note(frontmatter, body)
 
-    out_path = config.output_dir / rel_path
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(final_content, encoding="utf-8")
 
-    _write_review(f, final_content, quality, config, rel_path)
-    mark_success(manifest, rel_path, f)
+    _write_review(f, final_content, config, rel_path)
+    _log_quality(config, rel_path, rating, missing_info)
+    mark_success(
+        manifest, rel_path, f,
+        created=frontmatter["created"],
+        modified=frontmatter["modified"],
+        body_hash=new_body_hash,
+    )
 
 
-def _write_review(original: Path, final_content: str, quality: str, config: Config, rel_path: str) -> None:
+def _log_quality(config: Config, rel_path: str, rating, missing_info: str) -> None:
+    """Audit trail for low-quality or unrated notes (replaces needs_review)."""
+    if rating is None:
+        logger.warning("No rating returned for %s", rel_path)
+        return
+    if rating < 6:
+        logger.warning("Low quality rating for %s: %s/10 -- %s",
+                       rel_path, rating, missing_info or "(no detail)")
+
+
+def _write_review(original: Path, final_content: str, config: Config, rel_path: str) -> None:
     original_text = original.read_text(encoding="utf-8", errors="replace")
     diff = difflib.unified_diff(
         original_text.splitlines(keepends=True),
@@ -216,11 +287,3 @@ def _write_review(original: Path, final_content: str, quality: str, config: Conf
     diff_path = (config.review_dir / rel_path).with_suffix(".diff")
     diff_path.parent.mkdir(parents=True, exist_ok=True)
     diff_path.write_text("".join(diff) or "(no textual diff)\n", encoding="utf-8")
-
-    if quality:
-        report_path = config.review_dir / "quality_report.md"
-        is_new = not report_path.exists()
-        with report_path.open("a", encoding="utf-8") as fh:
-            if is_new:
-                fh.write("# Quality report\n\n| Note | Quality assessment |\n|---|---|\n")
-            fh.write(f"| {rel_path} | {' '.join(quality.split())} |\n")

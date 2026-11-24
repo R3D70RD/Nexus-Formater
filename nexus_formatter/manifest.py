@@ -47,9 +47,38 @@ def needs_processing(rel_path: str, path: Path, manifest: Dict[str, dict],
     return False
 
 
-def mark_success(manifest: Dict[str, dict], rel_path: str, path: Path) -> None:
-    manifest[rel_path] = {"hash": file_hash(path), "status": "success", "error": None}
+def get_entry(manifest: Dict[str, dict], rel_path: str) -> dict:
+    """Return the manifest entry for a note, or an empty dict if absent."""
+    return manifest.get(rel_path) or {}
+
+
+def mark_success(
+    manifest: Dict[str, dict],
+    rel_path: str,
+    path: Path,
+    created: str,
+    modified: str,
+    body_hash: str,
+) -> None:
+    manifest[rel_path] = {
+        "hash": file_hash(path),
+        "status": "success",
+        "error": None,
+        "created": created,
+        "modified": modified,
+        "body_hash": body_hash,
+    }
 
 
 def mark_failed(manifest: Dict[str, dict], rel_path: str, path: Path, error: str) -> None:
-    manifest[rel_path] = {"hash": file_hash(path), "status": "failed", "error": error}
+    # Preserve any previously recorded created/modified/body_hash so a
+    # transient failure doesn't reset the note's history.
+    prev = manifest.get(rel_path) or {}
+    manifest[rel_path] = {
+        "hash": file_hash(path),
+        "status": "failed",
+        "error": error,
+        "created": prev.get("created"),
+        "modified": prev.get("modified"),
+        "body_hash": prev.get("body_hash"),
+    }
