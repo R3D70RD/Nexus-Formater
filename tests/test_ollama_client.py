@@ -72,6 +72,31 @@ def test_num_predict_and_num_ctx_are_sent_in_options(mock_post):
 
 
 @patch("nexus_formatter.ollama_client.requests.post")
+def test_json_schema_is_sent_in_payload(mock_post):
+    mock_post.return_value = _resp(200, {"message": {"content": "{}"}, "done_reason": "stop"})
+    client = OllamaClient("http://localhost:11434", "mock-model")
+    client.chat("sys", "user")
+    sent = mock_post.call_args.kwargs["json"]
+    assert isinstance(sent["format"], dict)
+    assert sent["format"]["type"] == "object"
+    assert "notes" in sent["format"]["properties"]
+
+
+@patch("nexus_formatter.ollama_client.requests.post")
+def test_400_raises_upgrade_message_without_retrying(mock_post):
+    mock_post.return_value = _resp(400, text="format: schema not supported")
+    client = OllamaClient("http://localhost:11434", "mock-model", max_retries=3)
+    try:
+        client.chat("sys", "user")
+        assert False, "expected OllamaError"
+    except OllamaError as e:
+        assert "Ollama >= 0.5" in str(e)
+        assert "Upgrade" in str(e)
+    # Not retryable: fail fast.
+    assert mock_post.call_count == 1
+
+
+@patch("nexus_formatter.ollama_client.requests.post")
 def test_defaults_are_unlimited_predict_with_bounded_ctx(mock_post):
     mock_post.return_value = _resp(200, {"message": {"content": "ok"}, "done_reason": "stop"})
     client = OllamaClient("http://localhost:11434", "mock-model")

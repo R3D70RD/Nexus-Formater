@@ -3,7 +3,14 @@ so no real Ollama server is required."""
 from pathlib import Path
 
 from nexus_formatter.config import Config
-from nexus_formatter.parsing import PROMPT_VERSION, parse_batch_response, strip_code_fences
+from nexus_formatter.parsing import (
+    PROMPT_VERSION,
+    body_hash,
+    derive_source_title,
+    parse_batch_response,
+    parse_response,
+    strip_code_fences,
+)
 from nexus_formatter.processor import run
 from tests.mock_client import AlwaysFailClient, MockOllamaClient
 
@@ -57,7 +64,11 @@ def test_batches_small_notes_and_writes_frontmatter(tmp_path):
     tcp_out = (config.output_dir / "TCP.md").read_text(encoding="utf-8")
     assert tcp_out.startswith("---\n")
     assert "type: concept" in tcp_out
-    assert "source: TCP.md" in tcp_out
+    assert "status: atomic" in tcp_out
+    assert 'source: ''[[TCP]]''' in tcp_out
+    assert "created:" in tcp_out
+    assert "modified:" in tcp_out
+    assert "needs_review" not in tcp_out
     assert "# TCP" in tcp_out
 
     original = (input_dir / "TCP.md").read_text(encoding="utf-8")
@@ -65,8 +76,6 @@ def test_batches_small_notes_and_writes_frontmatter(tmp_path):
 
     diff_path = config.review_dir / "TCP.diff"
     assert diff_path.exists()
-    quality_report = (config.review_dir / "quality_report.md").read_text(encoding="utf-8")
-    assert "TCP.md" in quality_report
 
 
 def test_second_run_skips_unchanged_notes(tmp_path):
@@ -167,31 +176,95 @@ def test_empty_notes_are_skipped_without_calling_llm(tmp_path):
 def test_parse_batch_response_tolerates_code_fences(tmp_path):
     batch = {1: tmp_path / "a.md"}
     raw = (
-        '>>>NOTE_START id=0001 file="a.md"<<<\n'
-        "```markdown\n"
-        "---\ntype: concept\n---\n# A\n"
-        "```\n"
-        ">>>NOTE_END id=0001<<<"
+        "```json\n"
+        '{"notes": [{"id": 1, "frontmatter": {"type": "concept"}, '
+        '"body": "# A", "rating": 8, "missing_info": ""}]}\n'
+        "```"
     )
     parsed = parse_batch_response(raw, batch)
     assert 1 in parsed
-    assert parsed[1].startswith("---")
-    assert "```" not in parsed[1]
+    assert parsed[1]["body"] == "# A"
+    assert parsed[1]["rating"] == 8.0
 
 
-def test_parse_batch_response_ignores_prose_outside_markers(tmp_path):
+def test_parse_batch_response_ignores_prose_outside_json(tmp_path):
     batch = {1: tmp_path / "a.md"}
     raw = (
         "Sure, here is the note you asked for:\n\n"
-        '>>>NOTE_START id=0001 file="a.md"<<<\n'
-        "---\ntype: concept\n---\n# A\n"
-        ">>>NOTE_END id=0001<<<\n\n"
+        '{"notes": [{"id": 1, "frontmatter": {"type": "concept"}, '
+        '"body": "# A", "rating": 8, "missing_info": ""}]}\n\n'
         "Let me know if you need anything else!"
     )
     parsed = parse_batch_response(raw, batch)
-    assert parsed[1].startswith("---")
-    assert "Sure" not in parsed[1]
-    assert "Let me know" not in parsed[1]
+    assert 1 in parsed
+    assert parsed[1]["body"] == "# A"
+
+
+def test_parse_batch_response_returns_empty_on_invalid_json(tmp_path):
+    batch = {1: tmp_path / "a.md"}
+    assert parse_batch_response("not json at all", batch) == {}
+
+
+def test_parse_response_falls_back_to_markers(tmp_path):
+    batch = {1: tmp_path / "a.md"}
+    raw = (
+        '>>>NOTE_START id=0001 file="a.md"<<<\n'
+        "---\ntype: concept\ndomain: networking\n---\n\n# A\n\nbody\n\n"
+        ">>>QUALITY_RATING<<<\nRating: 7/10\nMissing: none\n"
+        ">>>NOTE_END id=0001<<<"
+    )
+    parsed = parse_response(raw, batch)
+    assert 1 in parsed
+    assert parsed[1]["body"].startswith("# A")
+    assert parsed[1]["rating"] == 7.0
+
+
+def test_parse_response_prefers_json_when_both_present(tmp_path):
+    batch = {1: tmp_path / "a.md"}
+    raw = (
+        '{"notes": [{"id": 1, "frontmatter": {"type": "concept"}, '
+        '"body": "# JSON", "rating": 9, "missing_info": ""}]}\n'
+        '>>>NOTE_START id=0001 file="a.md"<<<\n# MARKER\n>>>NOTE_END id=0001<<<'
+    )
+    parsed = parse_response(raw, batch)
+    assert parsed[1]["body"] == "# JSON"
+
+
+def test_marker_mode_end_to_end(tmp_path):
+    config, input_dir = make_config(tmp_path)
+    write_note(input_dir, "TCP.md", "TCP content")
+    client = MockOllamaClient(marker_mode=True)
+    stats = run(config, client=client)
+    assert stats["success"] == 1
+    out = (config.output_dir / "TCP.md").read_text(encoding="utf-8")
+    assert "status: atomic" in out
+    assert "# TCP" in out
+
+
+def test_parse_batch_response_accepts_flat_single_note_shape(tmp_path):
+    # Some models ignore the {"notes": [...]} contract and emit a flat object.
+    batch = {1: tmp_path / "a.md"}
+    raw = (
+        '{"id": "0001", "file": "a.md", "title": "A", '
+        '"content": "# A\\n\\nbody", "quality_rating": "8/10", '
+        '"missing_info": "none"}'
+    )
+    parsed = parse_batch_response(raw, batch)
+    assert 1 in parsed
+    assert parsed[1]["body"] == "# A\n\nbody"
+    assert parsed[1]["rating"] == 8.0
+    assert parsed[1]["missing_info"] == "none"
+
+
+def test_derive_source_title_prefers_h1(tmp_path):
+    p = tmp_path / "raw.md"
+    assert derive_source_title(p, "# Real Title\n\nbody") == "Real Title"
+    assert derive_source_title(p, "no heading here") == "raw"
+
+
+def test_body_hash_is_stable_and_whitespace_insensitive():
+    assert body_hash("# A\n\nbody") == body_hash("  # A\n\nbody  \n")
+    assert body_hash("# A") != body_hash("# B")
 
 
 def test_strip_code_fences_only_unwraps_whole_text():
@@ -202,4 +275,42 @@ def test_strip_code_fences_only_unwraps_whole_text():
 
 
 def test_prompt_version_is_defined():
-    assert isinstance(PROMPT_VERSION, int) and PROMPT_VERSION >= 1
+    assert isinstance(PROMPT_VERSION, int) and PROMPT_VERSION >= 3
+
+
+def test_created_preserved_and_modified_bumps_only_on_body_change(tmp_path):
+    config, input_dir = make_config(tmp_path)
+    write_note(input_dir, "TCP.md", "TCP content")
+    client = MockOllamaClient()
+
+    run(config, client=client)
+    first = (config.output_dir / "TCP.md").read_text(encoding="utf-8")
+    assert "created:" in first and "modified:" in first
+
+    # Force a reprocess with identical model output: modified must not bump.
+    config.force = True
+    run(config, client=client)
+    second = (config.output_dir / "TCP.md").read_text(encoding="utf-8")
+    assert _fm_field(first, "created") == _fm_field(second, "created")
+    assert _fm_field(first, "modified") == _fm_field(second, "modified")
+
+
+def test_low_rating_logs_warning_without_needs_review_tag(tmp_path, caplog):
+    config, input_dir = make_config(tmp_path)
+    write_note(input_dir, "TCP.md", "TCP content")
+    client = MockOllamaClient(low_rating_ids={1})
+
+    with caplog.at_level("WARNING"):
+        run(config, client=client)
+
+    out = (config.output_dir / "TCP.md").read_text(encoding="utf-8")
+    assert "needs_review" not in out
+    assert "status: atomic" in out
+    assert any("Low quality rating" in r.message for r in caplog.records)
+
+
+def _fm_field(text: str, key: str) -> str:
+    for line in text.splitlines():
+        if line.startswith(f"{key}:"):
+            return line.split(":", 1)[1].strip()
+    return ""
