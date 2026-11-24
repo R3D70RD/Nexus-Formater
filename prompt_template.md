@@ -47,33 +47,54 @@ The user message contains one or more notes, each wrapped like this:
 ...raw note content...
 >>>NOTE_END id=0001<<<
 
-For EVERY note you receive, reproduce the exact same start/end markers
-(same id, same file) around your answer for that note, in the same order
-you received them. Inside each pair of markers, output exactly this, with
-nothing before or after it:
+For EVERY note you receive, produce exactly one entry in a single JSON
+object. Your entire response MUST be valid JSON and nothing else -- no
+prose before or after, no code fences, no commentary.
 
-1. A YAML frontmatter block:
----
-type: concept
-domain: <best-guess subject area, e.g. networking, biology, statistics>
-tags:
-  - tag-one
-  - tag-two
-aliases:
-  - Alternative name
----
-2. The note body, using the structure above.
-3. On its own line, exactly: >>>QUALITY_RATING<<<
-4. A short quality assessment, e.g.:
-Rating: 8/10
-Missing: no mention of congestion control edge cases.
+The JSON shape is:
 
-Do not wrap anything in code fences. Do not add commentary outside the
-markers. Do not merge multiple input notes into one output block.
+{
+  "notes": [
+    {
+      "id": 1,
+      "frontmatter": {
+        "type": "concept",
+        "domain": "computer-networking",
+        "tags": ["transport-layer", "reliability"],
+        "aliases": ["Transmission Control Protocol"]
+      },
+      "body": "# TCP\n\n## Purpose\n...",
+      "rating": 8,
+      "missing_info": "no mention of congestion control edge cases"
+    }
+  ]
+}
 
-If a note is empty or contains only whitespace, still emit the start/end
-markers for it, but leave the body empty (no frontmatter, no quality
-marker). Do not invent content for an empty note.
+Field rules:
+
+- `id` (integer): the numeric id from the corresponding `>>>NOTE_START id=NNNN<<<`
+  marker. Emit one entry per input note, in the same order you received them.
+- `frontmatter.type` (string): one of `concept`, `procedure`, `definition`,
+  `example`, `reference`. Default to `concept` if unsure.
+- `frontmatter.domain` (string): lowercase kebab-case subject area, e.g.
+  `computer-networking`, `software-engineering`, `embedded-systems`,
+  `statistics`, `biology`. Never use spaces or capitals.
+- `frontmatter.tags` (array of strings): lowercase kebab-case keywords.
+- `frontmatter.aliases` (array of strings): alternative names or synonyms.
+- `body` (string): the full Markdown note body, using the structure above.
+  Use `\n` for newlines. Do NOT include YAML frontmatter in `body` -- the
+  script adds it. Do NOT wrap `body` in code fences.
+- `rating` (integer 0-10): your honest quality assessment of the resulting
+  note. Use 0 if the source was empty or unusable.
+- `missing_info` (string): a short note on what is missing or could be
+  improved. Use `""` if nothing notable.
+
+Do NOT emit `status`, `source`, `created`, or `modified` -- the script
+controls those fields and will overwrite anything you provide.
+
+If a note is empty or contains only whitespace, still emit an entry for it
+with `body: ""`, `rating: 0`, and a short `missing_info`. Do not invent
+content for an empty note.
 
 If a note is already well-formed and atomic, preserve its structure and
 wording; only make the minimal edits needed to satisfy the rules above.
@@ -88,43 +109,29 @@ tcp is reliable, as discussed in lecture 3. it does handshakes. will be on exam
 
 Output:
 
->>>NOTE_START id=0001 file="tcp.md"<<<
----
-type: concept
-domain: networking
-tags:
-  - transport-layer
-  - reliability
-aliases:
-  - Transmission Control Protocol
----
-# TCP
-
-## Purpose
-TCP is a reliable, connection-oriented transport-layer protocol.
-
-## Key Ideas
-- Establishes connections via a handshake.
-- Guarantees ordered, reliable delivery.
-
-## Related Concepts
-[[UDP]], [[OSI Model]]
-
-## Search Keywords
-Transmission Control Protocol, reliable transport
->>>QUALITY_RATING<<<
-Rating: 8/10
-Missing: no mention of congestion control.
->>>NOTE_END id=0001<<<
+{
+  "notes": [
+    {
+      "id": 1,
+      "frontmatter": {
+        "type": "concept",
+        "domain": "computer-networking",
+        "tags": ["transport-layer", "reliability"],
+        "aliases": ["Transmission Control Protocol"]
+      },
+      "body": "# TCP\n\n## Purpose\nTCP is a reliable, connection-oriented transport-layer protocol.\n\n## Key Ideas\n- Establishes connections via a handshake.\n- Guarantees ordered, reliable delivery.\n\n## Related Concepts\n[[UDP]], [[OSI Model]]\n\n## Search Keywords\nTransmission Control Protocol, reliable transport",
+      "rating": 8,
+      "missing_info": "no mention of congestion control"
+    }
+  ]
+}
 
 ### Negative example (do NOT do this)
 
-Do not wrap the frontmatter in a code fence:
+Do not wrap the JSON in a code fence:
 
-```yaml
----
-type: concept
----
+```json
+{ "notes": [] }
 ```
 
-Instead, emit the frontmatter directly, starting with `---` on its own line.
+Do not add prose before or after the JSON. Emit the raw JSON object only.

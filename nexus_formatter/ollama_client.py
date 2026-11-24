@@ -27,6 +27,44 @@ class OllamaTruncatedError(OllamaError):
         self.raw = raw
 
 
+# JSON schema passed to Ollama's `format` field. Ollama >= 0.5 constrains
+# generation at the sampler level using this schema, which is far more
+# reliable than asking the model nicely in the prompt.
+RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "notes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "frontmatter": {
+                        "type": "object",
+                        "properties": {
+                            "type": {
+                                "type": "string",
+                                "enum": ["concept", "procedure", "definition",
+                                         "example", "reference"],
+                            },
+                            "domain": {"type": "string"},
+                            "tags": {"type": "array", "items": {"type": "string"}},
+                            "aliases": {"type": "array", "items": {"type": "string"}},
+                        },
+                        "required": ["type", "domain", "tags", "aliases"],
+                    },
+                    "body": {"type": "string"},
+                    "rating": {"type": "integer"},
+                    "missing_info": {"type": "string"},
+                },
+                "required": ["id", "frontmatter", "body", "rating", "missing_info"],
+            },
+        }
+    },
+    "required": ["notes"],
+}
+
+
 class OllamaClient:
     def __init__(self, base_url: str, model: str, temperature: float = 0.2,
                  timeout: int = 180, max_retries: int = 3, backoff_base: float = 2,
