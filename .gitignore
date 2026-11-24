@@ -3,12 +3,14 @@ __pycache__/
 .pytest_cache/
 .venv/
 
-# personal, machine-specific config -- keep config.example.yaml in git instead
+# personal, machine-specific config 
 config.yaml
 
 # generated content, not source
 logs/
 vault_processed/
 vault_review/
+vault_raw/
+vault_raw_extracted/
 .nexus_state/
 .aider*
